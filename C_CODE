@@ -1,0 +1,220 @@
+/*
+ * Auto Pool Leveling – Fixed Logic (small distance = high water = drain)
+ * + Heater monitoring + live temperature display
+ */
+
+// ========== USER CONFIGURATION ==========
+// With sensor pointing horizontally from left wall:
+// Small distance (<50cm) = water covers most of pool → high level → DRAIN
+// Large distance (>200cm) = water only on left side → low level → FILL
+const bool INVERT_MAPPING = false;   // false = small distance = high coverage (drain)
+
+const float POOL_WIDTH = 300.0;     // cm (max distance to far wall)
+const float MIN_DIST = 5.0;         // cm (sensor touching water)
+
+// Motor speed limits
+const int MAX_SPEED = 255;
+const int MIN_FILL_SPEED = 80;
+const int MIN_DRAIN_SPEED = 80;
+
+// Temperature setpoint
+const float TARGET_TEMP = 24.0;
+
+// Heater resistor value (ohms)
+const float HEATER_RESISTOR = 500.0;
+const float HEATER_SUPPLY_VOLTAGE = 5.0;  // Volts
+
+// ========== PIN DEFINITIONS ==========
+const int ENA = 3, IN1 = 5, IN2 = 6;
+const int ENB = 11, IN3 = 9, IN4 = 10;
+const int trigPin = 7, echoPin = 8;
+const int tempPin = A0, heaterPin = 12;
+
+// ========== GLOBAL VARIABLES ==========
+enum State { IDLE, FILLING, DRAINING };
+State currentState = IDLE;
+
+// ========== SETUP ==========
+void setup() {
+  Serial.begin(9600);
+  Serial.println("Pool Leveling - Fixed Logic + Temp Display");
+
+  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pinMode(trigPin, OUTPUT); pinMode(echoPin, INPUT);
+  pinMode(heaterPin, OUTPUT);
+  digitalWrite(heaterPin, LOW);
+  stopAllMotors();
+  delay(500);
+}
+
+// ========== MAIN LOOP ==========
+void loop() {
+  // Temperature reading
+  float temp = readTemperature();
+  controlHeater(temp);  // prints when heater changes state
+
+  // Ultrasonic distance and coverage
+  float distance = getAverageDistance();
+  float coverage = computeCoverage(distance, INVERT_MAPPING);
+
+  // State machine (hysteresis)
+  int fillSpeed = 0, drainSpeed = 0;
+
+  switch (currentState) {
+    case IDLE:
+      if (coverage < 30.0) {
+        currentState = FILLING;
+        Serial.println("State: IDLE -> FILLING");
+      } else if (coverage > 70.0) {
+        currentState = DRAINING;
+        Serial.println("State: IDLE -> DRAINING");
+      }
+      break;
+
+    case FILLING:
+      if (coverage >= 50.0) {
+        currentState = IDLE;
+        Serial.println("State: FILLING -> IDLE");
+      } else {
+        fillSpeed = map(coverage, 0, 30, MAX_SPEED, MIN_FILL_SPEED);
+        fillSpeed = constrain(fillSpeed, MIN_FILL_SPEED, MAX_SPEED);
+      }
+      break;
+
+    case DRAINING:
+      if (coverage <= 50.0) {
+        currentState = IDLE;
+        Serial.println("State: DRAINING -> IDLE");
+      } else {
+        drainSpeed = map(coverage, 70, 100, MIN_DRAIN_SPEED, MAX_SPEED);
+        drainSpeed = constrain(drainSpeed, MIN_DRAIN_SPEED, MAX_SPEED);
+      }
+      break;
+  }
+
+  setFillMotor(fillSpeed);
+  setDrainMotor(drainSpeed);
+
+  // Debug output including temperature
+  Serial.print("Temp: "); Serial.print(temp);
+  Serial.print("°C | Dist: "); Serial.print(distance);
+  Serial.print(" cm | Coverage: "); Serial.print(coverage);
+  Serial.print("% | State: ");
+  if (currentState == IDLE) Serial.print("IDLE");
+  else if (currentState == FILLING) Serial.print("FILLING");
+  else Serial.print("DRAINING");
+  Serial.print(" | Fill: "); Serial.print(fillSpeed);
+  Serial.print(" | Drain: "); Serial.println(drainSpeed);
+
+  delay(200);
+}
+
+// ========== HELPER FUNCTIONS ==========
+
+float readTemperature() {
+  int raw = analogRead(tempPin);
+  float voltage = raw * (5.0 / 1023.0);
+  return (voltage - 0.5) * 100.0;
+}
+
+float getAverageDistance() {
+  float sum = 0;
+  int valid = 0;
+  for (int i = 0; i < 3; i++) {
+    float d = getDistance();
+    if (d >= 2.0 && d <= POOL_WIDTH + 50) {
+      sum += d;
+      valid++;
+    }
+    delay(30);
+  }
+  if (valid == 0) return 100.0;
+  return sum / valid;
+}
+
+float getDistance() {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  long duration = pulseIn(echoPin, HIGH, 30000);
+  if (duration == 0) return POOL_WIDTH + 10;
+  return duration * 0.034 / 2.0;
+}
+
+// Compute coverage (0% = empty, 100% = full)
+float computeCoverage(float distance, bool inverted) {
+  float cov;
+  if (inverted) {
+    // inverted: small distance = low coverage
+    if (distance >= POOL_WIDTH) cov = 100.0;
+    else if (distance <= MIN_DIST) cov = 0.0;
+    else cov = (distance - MIN_DIST) / (POOL_WIDTH - MIN_DIST) * 100.0;
+  } else {
+    // normal: small distance = high coverage (water close)
+    if (distance <= MIN_DIST) cov = 100.0;
+    else if (distance >= POOL_WIDTH) cov = 0.0;
+    else cov = (POOL_WIDTH - distance) / (POOL_WIDTH - MIN_DIST) * 100.0;
+  }
+  return constrain(cov, 0.0, 100.0);
+}
+
+void setFillMotor(int speed) {
+  speed = constrain(speed, 0, 255);
+  if (speed > 0) {
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+    analogWrite(ENA, speed);
+  } else {
+    analogWrite(ENA, 0);
+    digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  }
+}
+
+void setDrainMotor(int speed) {
+  speed = constrain(speed, 0, 255);
+  if (speed > 0) {
+    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+    analogWrite(ENB, speed);
+  } else {
+    analogWrite(ENB, 0);
+    digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+  }
+}
+
+void stopAllMotors() {
+  analogWrite(ENA, 0); analogWrite(ENB, 0);
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+}
+
+void controlHeater(float temp) {
+  static bool heaterOn = false;
+  bool newState = heaterOn;
+  
+  if (temp < TARGET_TEMP - 0.5 && !heaterOn) {
+    newState = true;
+  } else if (temp > TARGET_TEMP + 0.5 && heaterOn) {
+    newState = false;
+  }
+  
+  if (newState != heaterOn) {
+    heaterOn = newState;
+    digitalWrite(heaterPin, heaterOn ? HIGH : LOW);
+    
+    if (heaterOn) {
+      float current = HEATER_SUPPLY_VOLTAGE / HEATER_RESISTOR;
+      float power = HEATER_SUPPLY_VOLTAGE * current * 1000;
+      Serial.print("Heater ON | Voltage: ");
+      Serial.print(HEATER_SUPPLY_VOLTAGE);
+      Serial.print("V | Current: ");
+      Serial.print(current * 1000);
+      Serial.print("mA | Power: ");
+      Serial.print(power);
+      Serial.println("mW");
+    } else {
+      Serial.println("Heater OFF");
+    }
+  }
+}
